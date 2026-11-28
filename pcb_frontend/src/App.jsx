@@ -3,6 +3,9 @@ import React, { useState, useEffect, useRef } from 'react';
 // Backend base URL. Override with VITE_API_URL (e.g. in pcb_frontend/.env)
 // when the API is not on localhost:5000.
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+// Must match the backend's ADMIN_TOKEN when that is set (sent on DELETEs).
+const ADMIN_TOKEN = import.meta.env.VITE_ADMIN_TOKEN || '';
+const deleteHeaders = ADMIN_TOKEN ? { 'X-Admin-Token': ADMIN_TOKEN } : {};
 
 // Custom inline SVG Icons for zero-dependency high performance
 const Icons = {
@@ -83,6 +86,11 @@ function App() {
 
   // Refs for auto-scroll
   const consoleEndRef = useRef(null);
+  // Object URL of the image currently shown; lets a late img.onload for a
+  // previously selected file recognise that it is stale.
+  const currentPreviewRef = useRef(null);
+  // Pending "progress" log timers of the scan in flight.
+  const progressTimersRef = useRef([]);
   // Latest backend status for the health-check interval. The interval
   // callback is created once on mount, so reading `backendOnline` state there
   // would always see the initial value (null).
@@ -230,6 +238,7 @@ function App() {
       setSelectedFile(file);
       if (previewUrl) URL.revokeObjectURL(previewUrl);  // free the previous image
       const url = URL.createObjectURL(file);
+      currentPreviewRef.current = url;
       setPreviewUrl(url);
       setResultImage(null);
       setDefects([]);
@@ -241,6 +250,9 @@ function App() {
       const img = new Image();
       img.src = url;
       img.onload = () => {
+        // A newer file was chosen while this one decoded: ignore, otherwise
+        // the overlay would be scaled to the wrong image's dimensions.
+        if (currentPreviewRef.current !== url) return;
         setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
         addLog('SYS', `Loaded '${file.name}' (${img.naturalWidth}×${img.naturalHeight}px).`);
       };
@@ -277,17 +289,18 @@ function App() {
     
     addLog('SYS', 'Starting inspection...');
     
-    setTimeout(() => {
-      addLog('GATE', `Uploading ${selectedFile.name}...`);
-    }, 150);
-
-    setTimeout(() => {
-      addLog('AI', 'Loading model...');
-    }, 350);
-
-    setTimeout(() => {
-      addLog('AI', 'Running inference...');
-    }, 550);
+    // Cosmetic progress lines. They are cancelled as soon as the request
+    // settles so they can never appear after "Inspection complete".
+    progressTimersRef.current.forEach(clearTimeout);
+    progressTimersRef.current = [
+      setTimeout(() => addLog('GATE', `Uploading ${selectedFile.name}...`), 150),
+      setTimeout(() => addLog('AI', 'Loading model...'), 350),
+      setTimeout(() => addLog('AI', 'Running inference...'), 550),
+    ];
+    const stopProgressLogs = () => {
+      progressTimersRef.current.forEach(clearTimeout);
+      progressTimersRef.current = [];
+    };
 
     const formData = new FormData();
     formData.append('pcb_image', selectedFile);
@@ -305,6 +318,7 @@ function App() {
         success: false,
         error: `HTTP ${response.status} ${response.statusText}`
       }));
+      stopProgressLogs();
 
       if (data.success) {
         addLog('AI', `Inference finished. Total defects: ${data.defectCount} | Latency: ${data.latencies.inference_ms}ms`, 'ai');
@@ -334,8 +348,9 @@ function App() {
       } else {
         addLog('SYS', `Scan failed: ${data.error || data.message || 'unknown error'}`, 'err');
       }
-    } catch (err) {
+    } catch {
       // ── OFFLINE FALLBACK: record the attempt locally ──
+      stopProgressLogs();
       updateBackendOnline(false);
       addLog('SYS', 'Backend unreachable — switching to local mode.', 'err');
       addLog('SYS', 'Image loaded. AI inference requires the backend service.', 'err');
@@ -376,17 +391,21 @@ function App() {
     if (backendOnline && !id.startsWith('local_')) {
       try {
         const res = await fetch(`${API_BASE}/api/logs/${id}`, {
-          method: 'DELETE'
+          method: 'DELETE',
+          headers: deleteHeaders
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({ success: false, error: `HTTP ${res.status}` }));
         if (data.success) {
           addLog('DB', `Deleted record ${id}.`, 'db');
-          fetchHistory();
-          fetchStats();
-          return;
+        } else {
+          // The server answered but refused: don't pretend it was deleted.
+          addLog('SYS', `Delete failed: ${data.error || data.message || 'unknown error'}`, 'err');
         }
-      } catch (err) {
-        // Fall through to local delete
+        fetchHistory();
+        fetchStats();
+        return;
+      } catch {
+        // Network failure: fall through to local delete
       }
     }
     // Local fallback delete
@@ -401,24 +420,32 @@ function App() {
   const clearAllLogs = async () => {
     if (!window.confirm("Delete all inspection history? This cannot be undone.")) return;
     
+    // The local backup is always cleared.
+    saveLocalLogs([]);
+
     if (backendOnline) {
       try {
         const res = await fetch(`${API_BASE}/api/logs`, {
-          method: 'DELETE'
+          method: 'DELETE',
+          headers: deleteHeaders
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({ success: false, error: `HTTP ${res.status}` }));
         if (data.success) {
           addLog('DB', 'All history cleared.', 'db');
+        } else {
+          addLog('SYS', `Failed to clear server history: ${data.error || data.message || 'unknown error'}`, 'err');
         }
-      } catch (err) {
-        addLog('SYS', 'Failed to clear remote history.', 'err');
+      } catch {
+        addLog('SYS', 'Failed to clear server history: backend unreachable.', 'err');
       }
+      // Show what the server actually holds now, not an assumed empty list.
+      fetchHistory();
+      fetchStats();
+      return;
     }
-    // Always clear local too
-    saveLocalLogs([]);
     setHistoryLogs([]);
     setStats(computeLocalStats([]));
-    addLog('DB', 'All history cleared.', 'db');
+    addLog('DB', 'Local history cleared.', 'db');
   };
 
   // Clean class labels for front-end rendering
@@ -569,6 +596,7 @@ function App() {
                       onClick={() => {
                         setSelectedFile(null);
                         if (previewUrl) URL.revokeObjectURL(previewUrl);
+                        currentPreviewRef.current = null;
                         setPreviewUrl(null);
                         setResultImage(null);
                         setDefects([]);

@@ -13,8 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir ultralytics flask flask-cors pillow
 
-# Copy model weights and the service code
-COPY runs /app/runs
+# Copy the service code. Model weights are NOT baked in: runs/ is gitignored,
+# so "COPY runs" failed on every fresh clone. docker-compose mounts ./runs
+# into /app/runs at run time instead (see the ai_service volumes entry).
 COPY ai_service.py /app/ai_service.py
 
 # Expose microservice port
