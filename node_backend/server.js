@@ -6,6 +6,7 @@ const FormData = require('form-data');
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 // Load secrets from the repo-root .env for local runs (Node >= 20.12).
 // In Docker, docker-compose passes the same variables in, so no file is needed.
@@ -27,8 +28,14 @@ app.use(express.json());
 // Optional shared secret for destructive routes. When ADMIN_TOKEN is set,
 // DELETE requests must send it in the X-Admin-Token header.
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+function tokenMatches(given) {
+    // Constant-time compare so the token can't be guessed byte by byte from timing.
+    const a = crypto.createHash('sha256').update(String(given || '')).digest();
+    const b = crypto.createHash('sha256').update(ADMIN_TOKEN).digest();
+    return crypto.timingSafeEqual(a, b);
+}
 function requireAdmin(req, res, next) {
-    if (ADMIN_TOKEN && req.get('x-admin-token') !== ADMIN_TOKEN) {
+    if (ADMIN_TOKEN && !tokenMatches(req.get('x-admin-token'))) {
         return res.status(401).json({ success: false, error: "Admin token required." });
     }
     return next();
@@ -40,12 +47,25 @@ const storage = multer.memoryStorage();
 // upload can exhaust the process's memory.
 const upload = multer({ storage: storage, limits: { fileSize: 20 * 1024 * 1024 } });
 
+// busboy decodes multipart filenames as latin1, which turns e.g. "café.png"
+// into mojibake. Re-decode as UTF-8 when that round-trips cleanly.
+function decodeFilename(name) {
+    const utf8 = Buffer.from(name || '', 'latin1').toString('utf8');
+    return utf8.includes('\uFFFD') ? name : utf8;
+}
+
+// Without a timeout a stalled AI service hangs the request (and keeps the
+// upload buffered in memory) forever.
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 60000;
+
 // MongoDB connection string comes from the environment, never from source code.
 const MONGO_URI = process.env.MONGO_URI;
 
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000';
 
 let inMemoryDbFallback = []; // In-memory fallback for offline environments
+// Cap the fallback so a long run without MongoDB can't grow it without bound.
+const MAX_IN_MEMORY_LOGS = 1000;
 
 // Live connection state. A one-time flag set when the first connect resolved
 // stayed true after Atlas dropped, so every request then waited out
@@ -59,7 +79,7 @@ if (!MONGO_URI) {
 } else {
     mongoose.connection.on('connected', () => {
         console.log("MongoDB connected.");
-        flushFallbackToDb();
+        startFlush();
     });
     mongoose.connection.on('disconnected', () => {
         console.warn("MongoDB disconnected; using in-memory fallback until it reconnects.");
@@ -87,12 +107,13 @@ const ScanLog = mongoose.model('ScanLog', ScanLogSchema);
 
 // Scans saved in memory while the DB was unavailable are written to MongoDB
 // once it is reachable, so they are not hidden from History/Analytics later.
-let flushing = false;
+// The running flush, if any. Deletes wait for it: otherwise an insertMany
+// still in flight could write a just-deleted scan back into MongoDB.
+let flushPromise = null;
 async function flushFallbackToDb() {
-    if (flushing || inMemoryDbFallback.length === 0 || !isDbConnected()) return;
-    flushing = true;
+    if (inMemoryDbFallback.length === 0 || !isDbConnected()) return;
     const pending = [...inMemoryDbFallback];
-    let failedIds = new Set();
+    const failedIds = new Set();
     try {
         await ScanLog.insertMany(pending, { ordered: false });
     } catch (err) {
@@ -101,27 +122,44 @@ async function flushFallbackToDb() {
         // any other per-document error keeps that record in memory.
         const writeErrors = (err && err.writeErrors) || [];
         if (writeErrors.length === 0) {
-            console.error("Could not move in-memory scans to MongoDB:", err.message);
-            flushing = false;
+            console.error("Could not move in-memory scans to MongoDB:", err && err.message);
             return;
         }
         writeErrors
             .filter(e => e.code !== 11000)
-            .forEach(e => failedIds.add(pending[e.index]._id.toString()));
+            .forEach(e => {
+                const doc = pending[e.index];
+                if (doc) failedIds.add(doc._id.toString());
+            });
     }
     const flushedIds = new Set(
         pending.map(l => l._id.toString()).filter(id => !failedIds.has(id)));
     inMemoryDbFallback = inMemoryDbFallback.filter(l => !flushedIds.has(l._id.toString()));
     console.log(`Moved ${flushedIds.size} in-memory scan(s) to MongoDB.`);
-    flushing = false;
 }
+// Start a flush unless one is running. Never rejects: an unhandled rejection
+// here would crash the process on Node >= 15.
+function startFlush() {
+    if (!flushPromise) {
+        flushPromise = flushFallbackToDb()
+            .catch(err => console.error("In-memory flush failed:", err && err.message))
+            .finally(() => { flushPromise = null; });
+    }
+    return flushPromise;
+}
+const waitForFlush = () => flushPromise || Promise.resolve();
+
+// True when a database is configured but currently unreachable. Deletes must
+// fail then: clearing only memory and answering "success" let the records
+// come back as soon as MongoDB reconnected.
+const dbConfiguredButDown = () => Boolean(MONGO_URI) && !isDbConnected();
 
 const byNewest = (a, b) => new Date(b.timestamp) - new Date(a.timestamp);
 
 // Helper function to return combined or fallback data
 async function getLogs() {
     let dbLogs = [];
-    flushFallbackToDb();  // retry moving any in-memory scans (not awaited)
+    startFlush();  // retry moving any in-memory scans (not awaited)
     if (isDbConnected()) {
         try {
             dbLogs = await ScanLog.find().sort({ timestamp: -1 }).limit(30).lean();
@@ -129,8 +167,11 @@ async function getLogs() {
             console.error("Database query failed, using in-memory logs:", err.message);
         }
     }
-    // Merge: records that only exist in memory must still be visible.
-    return [...dbLogs, ...inMemoryDbFallback].sort(byNewest).slice(0, 30);
+    // Merge: records that only exist in memory must still be visible. While
+    // a flush is running a record can be in both, so de-duplicate by _id.
+    const dbIds = new Set(dbLogs.map(l => l._id.toString()));
+    const memOnly = inMemoryDbFallback.filter(l => !dbIds.has(l._id.toString()));
+    return [...dbLogs, ...memOnly].sort(byNewest).slice(0, 30);
 }
 
 // POST /api/scan — Upload and inspect an image
@@ -138,28 +179,30 @@ app.post('/api/scan', upload.single('pcb_image'), async (req, res) => {
     if (!req.file) {
         return res.status(400).json({ success: false, message: "No image file provided." });
     }
+    const filename = decodeFilename(req.file.originalname);
 
     try {
         // Forward image to AI service
         const form = new FormData();
         form.append('image', req.file.buffer, {
-            filename: req.file.originalname,
+            filename,
             contentType: req.file.mimetype
         });
 
         // Send to inference service
-        console.log(`Forwarding '${req.file.originalname}' to AI pipeline...`);
+        console.log(`Forwarding '${filename}' to AI pipeline...`);
         const pythonResponse = await axios.post(`${AI_SERVICE_URL}/predict`, form, {
             headers: form.getHeaders(),
             maxContentLength: Infinity,
-            maxBodyLength: Infinity
+            maxBodyLength: Infinity,
+            timeout: AI_TIMEOUT_MS
         });
 
         if (pythonResponse.data.success) {
             const aiData = pythonResponse.data;
             const logPayload = {
                 timestamp: new Date(),
-                filename: req.file.originalname,
+                filename,
                 defectsDetected: aiData.defect_count,
                 defects: aiData.defects.map(d => ({
                     classId: d.class_id,
@@ -185,6 +228,9 @@ app.post('/api/scan', upload.single('pcb_image'), async (req, res) => {
                 const mockId = new mongoose.Types.ObjectId();
                 savedEntry = { _id: mockId, ...logPayload };
                 inMemoryDbFallback.unshift(savedEntry);
+                if (inMemoryDbFallback.length > MAX_IN_MEMORY_LOGS) {
+                    inMemoryDbFallback.length = MAX_IN_MEMORY_LOGS;
+                }
             }
 
             // D. Dispatch processed metrics back to React frontend
@@ -208,7 +254,15 @@ app.post('/api/scan', upload.single('pcb_image'), async (req, res) => {
         const upstream = networkError.response && networkError.response.data;
         if (upstream && upstream.error) {
             console.error("AI service returned an error:", upstream.error);
-            return res.status(502).json({ success: false, error: upstream.error });
+            // A 4xx (bad image, too many pixels) is the client's fault: pass it
+            // through. Only upstream 5xx means the gateway's dependency failed.
+            const upStatus = networkError.response.status;
+            const status = upStatus >= 400 && upStatus < 500 ? upStatus : 502;
+            return res.status(status).json({ success: false, error: upstream.error });
+        }
+        if (networkError.code === 'ECONNABORTED' || networkError.code === 'ETIMEDOUT') {
+            console.error("AI service timed out:", networkError.message);
+            return res.status(504).json({ success: false, error: "AI microservice timed out." });
         }
         console.error("Communications failure with Python backend:", networkError.message);
         return res.status(502).json({ success: false, error: "AI microservice pipeline currently unreachable." });
@@ -240,6 +294,8 @@ app.get('/api/stats', async (req, res) => {
             spurious_copper: 0
         };
 
+        // A record mid-flush would be counted in both MongoDB and memory.
+        await waitForFlush();
         if (isDbConnected()) {
             try {
                 totalScans = await ScanLog.countDocuments();
@@ -310,6 +366,10 @@ app.get('/api/stats', async (req, res) => {
 app.delete('/api/logs/:id', requireAdmin, async (req, res) => {
     const logId = req.params.id;
     try {
+        await waitForFlush();
+        if (dbConfiguredButDown()) {
+            return res.status(503).json({ success: false, error: "Database unavailable; record not deleted." });
+        }
         let deleted = false;
         if (isDbConnected() && mongoose.isValidObjectId(logId)) {
             try {
@@ -317,6 +377,7 @@ app.delete('/api/logs/:id', requireAdmin, async (req, res) => {
                 if (resDb) deleted = true;
             } catch (dbErr) {
                 console.error("Database deletion failed:", dbErr.message);
+                return res.status(500).json({ success: false, error: "Database deletion failed: " + dbErr.message });
             }
         }
         
@@ -338,6 +399,10 @@ app.delete('/api/logs/:id', requireAdmin, async (req, res) => {
 // 5. DELETE route: Wipe all logs
 app.delete('/api/logs', requireAdmin, async (req, res) => {
     try {
+        await waitForFlush();
+        if (dbConfiguredButDown()) {
+            return res.status(503).json({ success: false, error: "Database unavailable; history not cleared." });
+        }
         if (isDbConnected()) {
             try {
                 await ScanLog.deleteMany({});
@@ -365,6 +430,12 @@ function round(val, places) {
 app.use((err, req, res, next) => {
     if (err instanceof multer.MulterError) {
         const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        return res.status(status).json({ success: false, error: err.message });
+    }
+    // Errors that carry an HTTP status (e.g. express.json()'s 400 for a
+    // malformed body) keep it instead of becoming a 500.
+    const status = err.status || err.statusCode;
+    if (status >= 400 && status < 500) {
         return res.status(status).json({ success: false, error: err.message });
     }
     console.error("Unhandled error:", err);
