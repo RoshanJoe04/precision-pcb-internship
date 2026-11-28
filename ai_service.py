@@ -1,4 +1,6 @@
 import io
+import os
+import sys
 import time
 import base64
 import torch
@@ -10,15 +12,27 @@ from PIL import Image
 app = Flask(__name__)
 CORS(app)
 
+# Reject oversized uploads before they are read into memory (matches the
+# Node gateway's 20 MB multer limit). Flask answers 413 above this size.
+app.config['MAX_CONTENT_LENGTH'] = 20 * 1024 * 1024
+# Refuse images that would decode to a huge bitmap: a tiny compressed PNG can
+# declare e.g. 30000x30000 px (~2.7 GB as RGB). The header is checked first.
+MAX_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
 # Auto-detect CUDA availability
 device = 0 if torch.cuda.is_available() else 'cpu'
 print(f"[startup] Device: {'cuda:0' if device == 0 else 'cpu'}", flush=True)
 
-import os
 MODEL_PATH = os.environ.get("MODEL_PATH", "runs/detect/train-4/weights/best.pt")
 if not os.path.exists(MODEL_PATH):
-    # Fallback to local Windows workspace path if relative path isn't found
-    MODEL_PATH = r"C:\Users\Roshan S Joe\OneDrive\Desktop\Project\runs\detect\train-4\weights\best.pt"
+    # Fail fast with an actionable message instead of silently switching to a
+    # machine-specific path that exists nowhere else.
+    print(f"[startup] ERROR: model weights not found at '{MODEL_PATH}'. "
+          "Set MODEL_PATH or place best.pt under runs/detect/train-4/weights/ "
+          "(in Docker, provide it through the ./runs volume).",
+          file=sys.stderr, flush=True)
+    sys.exit(1)
 
 print(f"[startup] Loading model: {MODEL_PATH}", flush=True)
 model = YOLO(MODEL_PATH)
@@ -31,8 +45,7 @@ def health():
         'success': True,
         'status': 'healthy',
         'device': 'cuda:0' if device == 0 else 'cpu',
-        'model_loaded': model is not None,
-        'model_path': MODEL_PATH
+        'model_loaded': model is not None
     }), 200
 
 @app.route('/predict', methods=['POST'])
@@ -44,8 +57,12 @@ def predict():
     try:
         # Read image from request
         file = request.files['image']
-        img = Image.open(file).convert("RGB")
+        img = Image.open(file)  # lazy: only the header is read here
         width, height = img.size
+        if width * height > MAX_IMAGE_PIXELS:
+            return jsonify({'success': False,
+                            'error': f'Image too large ({width}x{height} px)'}), 413
+        img = img.convert("RGB")
         
         # Run inference
         results = model.predict(source=img, conf=0.15, line_width=2, device=device)
@@ -109,9 +126,17 @@ def predict():
             }
         })
         
+    except (Image.UnidentifiedImageError, Image.DecompressionBombError) as e:
+        return jsonify({'success': False, 'error': f'Invalid image: {e}'}), 400
     except Exception as e:
         print(f"[error] {str(e)}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.errorhandler(413)
+def too_large(_e):
+    # MAX_CONTENT_LENGTH exceeded: answer in JSON like every other error.
+    return jsonify({'success': False, 'error': 'Upload exceeds 20 MB limit'}), 413
 
 if __name__ == '__main__':
     # debug=False prevents double model loading on Windows

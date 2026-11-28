@@ -15,8 +15,24 @@ if (fs.existsSync(envPath)) {
 }
 
 const app = express();
-app.use(cors());
+
+// Only the dashboard may call this API from a browser. With cors() wide open,
+// any web page the operator visited could fetch() the DELETE routes.
+// CORS_ORIGINS is a comma-separated list; the default is the Vite dev server.
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
+    .split(',').map(o => o.trim()).filter(Boolean);
+app.use(cors({ origin: CORS_ORIGINS }));
 app.use(express.json());
+
+// Optional shared secret for destructive routes. When ADMIN_TOKEN is set,
+// DELETE requests must send it in the X-Admin-Token header.
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+function requireAdmin(req, res, next) {
+    if (ADMIN_TOKEN && req.get('x-admin-token') !== ADMIN_TOKEN) {
+        return res.status(401).json({ success: false, error: "Admin token required." });
+    }
+    return next();
+}
 
 // File upload buffer
 const storage = multer.memoryStorage();
@@ -29,20 +45,28 @@ const MONGO_URI = process.env.MONGO_URI;
 
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000';
 
-let isDbConnected = false;
 let inMemoryDbFallback = []; // In-memory fallback for offline environments
+
+// Live connection state. A one-time flag set when the first connect resolved
+// stayed true after Atlas dropped, so every request then waited out
+// mongoose's 10 s command buffering before falling back.
+const isDbConnected = () => mongoose.connection.readyState === 1;
+// Fail fast instead of queueing commands while disconnected.
+mongoose.set('bufferCommands', false);
 
 if (!MONGO_URI) {
     console.warn("MONGO_URI is not set; using in-memory fallback. Copy .env.example to .env and fill it in.");
 } else {
-    mongoose.connect(MONGO_URI)
-      .then(() => {
-          console.log("MongoDB connected.");
-          isDbConnected = true;
-      })
+    mongoose.connection.on('connected', () => {
+        console.log("MongoDB connected.");
+        flushFallbackToDb();
+    });
+    mongoose.connection.on('disconnected', () => {
+        console.warn("MongoDB disconnected; using in-memory fallback until it reconnects.");
+    });
+    mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 5000 })
       .catch(err => {
           console.error("MongoDB connection failed, using in-memory fallback.", err.message);
-          isDbConnected = false;
       });
 }
 
@@ -61,16 +85,52 @@ const ScanLogSchema = new mongoose.Schema({
 });
 const ScanLog = mongoose.model('ScanLog', ScanLogSchema);
 
+// Scans saved in memory while the DB was unavailable are written to MongoDB
+// once it is reachable, so they are not hidden from History/Analytics later.
+let flushing = false;
+async function flushFallbackToDb() {
+    if (flushing || inMemoryDbFallback.length === 0 || !isDbConnected()) return;
+    flushing = true;
+    const pending = [...inMemoryDbFallback];
+    let failedIds = new Set();
+    try {
+        await ScanLog.insertMany(pending, { ordered: false });
+    } catch (err) {
+        // With ordered:false the other documents are still inserted. Duplicate
+        // _ids (code 11000) mean "already in the DB" and count as flushed;
+        // any other per-document error keeps that record in memory.
+        const writeErrors = (err && err.writeErrors) || [];
+        if (writeErrors.length === 0) {
+            console.error("Could not move in-memory scans to MongoDB:", err.message);
+            flushing = false;
+            return;
+        }
+        writeErrors
+            .filter(e => e.code !== 11000)
+            .forEach(e => failedIds.add(pending[e.index]._id.toString()));
+    }
+    const flushedIds = new Set(
+        pending.map(l => l._id.toString()).filter(id => !failedIds.has(id)));
+    inMemoryDbFallback = inMemoryDbFallback.filter(l => !flushedIds.has(l._id.toString()));
+    console.log(`Moved ${flushedIds.size} in-memory scan(s) to MongoDB.`);
+    flushing = false;
+}
+
+const byNewest = (a, b) => new Date(b.timestamp) - new Date(a.timestamp);
+
 // Helper function to return combined or fallback data
 async function getLogs() {
-    if (isDbConnected) {
+    let dbLogs = [];
+    flushFallbackToDb();  // retry moving any in-memory scans (not awaited)
+    if (isDbConnected()) {
         try {
-            return await ScanLog.find().sort({ timestamp: -1 }).limit(30);
+            dbLogs = await ScanLog.find().sort({ timestamp: -1 }).limit(30).lean();
         } catch (err) {
             console.error("Database query failed, using in-memory logs:", err.message);
         }
     }
-    return [...inMemoryDbFallback].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 30);
+    // Merge: records that only exist in memory must still be visible.
+    return [...dbLogs, ...inMemoryDbFallback].sort(byNewest).slice(0, 30);
 }
 
 // POST /api/scan — Upload and inspect an image
@@ -112,7 +172,7 @@ app.post('/api/scan', upload.single('pcb_image'), async (req, res) => {
 
             // C. Save scan log to active database or in-memory fallback
             let savedEntry = null;
-            if (isDbConnected) {
+            if (isDbConnected()) {
                 try {
                     savedEntry = await ScanLog.create(logPayload);
                 } catch (dbErr) {
@@ -180,7 +240,7 @@ app.get('/api/stats', async (req, res) => {
             spurious_copper: 0
         };
 
-        if (isDbConnected) {
+        if (isDbConnected()) {
             try {
                 totalScans = await ScanLog.countDocuments();
                 cleanScans = await ScanLog.countDocuments({ defectsDetected: 0 });
@@ -196,7 +256,7 @@ app.get('/api/stats', async (req, res) => {
                 ]);
 
                 categoryAggregation.forEach(cat => {
-                    if (defectCounts.hasOwnProperty(cat._id)) {
+                    if (Object.hasOwn(defectCounts, cat._id)) {
                         defectCounts[cat._id] = cat.count;
                     }
                 });
@@ -212,19 +272,19 @@ app.get('/api/stats', async (req, res) => {
             }
         }
 
-        // Run client-side calculation if DB is empty, disconnected, or threw errors
-        if (totalScans === 0) {
-            totalScans = inMemoryDbFallback.length;
-            inMemoryDbFallback.forEach(log => {
-                if (log.defectsDetected === 0) cleanScans++;
-                totalLatency += log.inferenceTimeMs;
-                log.defects.forEach(def => {
-                    if (defectCounts.hasOwnProperty(def.className)) {
-                        defectCounts[def.className]++;
-                    }
-                });
+        // Add scans that exist only in memory (DB down when they were taken,
+        // not yet flushed). Previously these were ignored whenever the DB had
+        // at least one document.
+        totalScans += inMemoryDbFallback.length;
+        inMemoryDbFallback.forEach(log => {
+            if (log.defectsDetected === 0) cleanScans++;
+            totalLatency += log.inferenceTimeMs || 0;
+            (log.defects || []).forEach(def => {
+                if (Object.hasOwn(defectCounts, def.className)) {
+                    defectCounts[def.className]++;
+                }
             });
-        }
+        });
 
         const avgLatency = totalScans > 0 ? (totalLatency / totalScans) : 0;
         const yieldRate = totalScans > 0 ? ((cleanScans / totalScans) * 100) : 100;
@@ -247,11 +307,11 @@ app.get('/api/stats', async (req, res) => {
 });
 
 // 4. DELETE route: Clear specific log
-app.delete('/api/logs/:id', async (req, res) => {
+app.delete('/api/logs/:id', requireAdmin, async (req, res) => {
     const logId = req.params.id;
     try {
         let deleted = false;
-        if (isDbConnected) {
+        if (isDbConnected() && mongoose.isValidObjectId(logId)) {
             try {
                 const resDb = await ScanLog.findByIdAndDelete(logId);
                 if (resDb) deleted = true;
@@ -276,13 +336,16 @@ app.delete('/api/logs/:id', async (req, res) => {
 });
 
 // 5. DELETE route: Wipe all logs
-app.delete('/api/logs', async (req, res) => {
+app.delete('/api/logs', requireAdmin, async (req, res) => {
     try {
-        if (isDbConnected) {
+        if (isDbConnected()) {
             try {
                 await ScanLog.deleteMany({});
             } catch (dbErr) {
+                // Report the failure: answering success here made the UI say
+                // "cleared" while every record was still stored.
                 console.error("Database purge failed:", dbErr.message);
+                return res.status(500).json({ success: false, error: "Database purge failed: " + dbErr.message });
             }
         }
         inMemoryDbFallback = [];
