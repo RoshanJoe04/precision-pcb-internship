@@ -49,6 +49,9 @@ function App() {
   const [selectedFile, setSelectedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [naturalSize, setNaturalSize] = useState({ width: 640, height: 640 });
+  // Size of the image the model actually saw (from the AI service). Box
+  // coordinates are in this space, so the overlay must be scaled to it.
+  const [scanSize, setScanSize] = useState(null);
   
   // Pipeline response data
   const [resultImage, setResultImage] = useState(null);
@@ -116,7 +119,10 @@ function App() {
     } catch { /* storage full — silently fail */ }
   };
 
-  const computeLocalStats = (logs) => {
+  const computeLocalStats = (allLogs) => {
+    // Offline attempts were never inspected: counting them as clean boards
+    // would inflate the yield rate.
+    const logs = allLogs.filter(l => !l.offlineScan);
     const totalScans = logs.length;
     const defectiveScans = logs.filter(l => l.defectsDetected > 0).length;
     const cleanScans = totalScans - defectiveScans;
@@ -244,6 +250,7 @@ function App() {
       setDefects([]);
       setDefectCount(0);
       setLatencies(null);
+      setScanSize(null);
       setSelectedDefectIdx(null);
       
       // Calculate natural image dimensions for interactive overlay scale matching
@@ -319,6 +326,8 @@ function App() {
         error: `HTTP ${response.status} ${response.statusText}`
       }));
       stopProgressLogs();
+      // The backend answered, so it is up even if the last health check failed.
+      updateBackendOnline(true);
 
       if (data.success) {
         addLog('AI', `Inference finished. Total defects: ${data.defectCount} | Latency: ${data.latencies.inference_ms}ms`, 'ai');
@@ -329,10 +338,12 @@ function App() {
         setDefects(data.defects);
         setDefectCount(data.defectCount);
         setLatencies(data.latencies);
+        setScanSize(data.imageSize || null);
 
-        // Also persist to localStorage as backup
+        // Also persist to localStorage as backup. Reuse the server's id so a
+        // later server-side delete can remove this copy too.
         const localRecord = {
-          _id: `local_${Date.now()}`,
+          _id: data.logId ? String(data.logId) : `local_${Date.now()}`,
           filename: selectedFile.name,
           timestamp: new Date().toISOString(),
           defectsDetected: data.defectCount,
@@ -371,11 +382,12 @@ function App() {
       setHistoryLogs(updatedLogs);
       setStats(computeLocalStats(updatedLogs));
 
-      // Show the raw image as the "result" (no annotation)
-      setResultImage(previewUrl);
+      // No inference ran, so show no result: displaying the raw image as a
+      // result rendered "No Defects Found / Board Passed" for an uninspected board.
+      setResultImage(null);
       setDefects([]);
       setDefectCount(0);
-      setLatencies({ inference_ms: 0, total_ms: 0 });
+      setLatencies(null);
 
       addLog('SYS', 'Scan logged locally. Start the backend to run AI inference.', 'sys');
     } finally {
@@ -396,22 +408,26 @@ function App() {
         });
         const data = await res.json().catch(() => ({ success: false, error: `HTTP ${res.status}` }));
         if (data.success) {
+          // Drop the local backup copy too, or it reappears in offline mode.
+          saveLocalLogs(getLocalLogs().filter(l => l._id !== id));
           addLog('DB', `Deleted record ${id}.`, 'db');
         } else {
           // The server answered but refused: don't pretend it was deleted.
           addLog('SYS', `Delete failed: ${data.error || data.message || 'unknown error'}`, 'err');
         }
-        fetchHistory();
-        fetchStats();
-        return;
       } catch {
-        // Network failure: fall through to local delete
+        // Nothing was deleted on the server; removing the row locally would
+        // only make it reappear on the next refresh.
+        addLog('SYS', 'Delete failed: backend unreachable.', 'err');
       }
+      fetchHistory();
+      fetchStats();
+      return;
     }
     // Local fallback delete
     const localLogs = getLocalLogs().filter(l => l._id !== id);
     saveLocalLogs(localLogs);
-    setHistoryLogs(backendOnline ? historyLogs.filter(l => l._id !== id) : localLogs);
+    setHistoryLogs(backendOnline ? prev => prev.filter(l => l._id !== id) : localLogs);
     setStats(computeLocalStats(localLogs));
     addLog('DB', `Deleted record locally.`, 'db');
   };
@@ -450,7 +466,7 @@ function App() {
 
   // Clean class labels for front-end rendering
   const formatClassName = (name) => {
-    return name.replace('_', ' ');
+    return (name || 'unknown').replaceAll('_', ' ');
   };
 
   return (
@@ -559,8 +575,7 @@ function App() {
                     {defects.length > 0 && (
                       <svg 
                         className="svg-overlay"
-                        viewBox={`0 0 ${naturalSize.width} ${naturalSize.height}`}
-                        preserveAspectRatio="none"
+                        viewBox={`0 0 ${(scanSize || naturalSize).width} ${(scanSize || naturalSize).height}`}
                       >
                         {defects.map((def, idx) => {
                           const [x1, y1, x2, y2] = def.box;
@@ -863,9 +878,13 @@ function HistoryTableRow({ log, onDelete, formatClassName }) {
         <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>{log.inferenceTimeMs}ms</td>
         <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 'bold' }}>{log.defectsDetected}</td>
         <td>
-          <span className={`history-badge ${log.defectsDetected === 0 ? 'clean' : 'defective'}`}>
-            {log.defectsDetected === 0 ? 'PASS' : 'FAIL'}
-          </span>
+          {log.offlineScan ? (
+            <span className="history-badge" title="Backend was offline; no inspection ran">N/A</span>
+          ) : (
+            <span className={`history-badge ${log.defectsDetected === 0 ? 'clean' : 'defective'}`}>
+              {log.defectsDetected === 0 ? 'PASS' : 'FAIL'}
+            </span>
+          )}
         </td>
         <td>
           <button className="history-delete-btn" onClick={onDelete} title="Delete Record">
@@ -993,7 +1012,7 @@ function ResponsiveBarChart({ data }) {
               textAnchor="end"
               style={{ textTransform: 'capitalize' }}
             >
-              {cat.replace('_', ' ')}
+              {cat.replaceAll('_', ' ')}
             </text>
             
             {/* Background bar slot */}

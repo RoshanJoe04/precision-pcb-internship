@@ -3,11 +3,12 @@ import os
 import sys
 import time
 import base64
+import threading
 import torch
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from ultralytics import YOLO
-from PIL import Image
+from PIL import Image, ImageOps
 
 app = Flask(__name__)
 CORS(app)
@@ -37,6 +38,10 @@ if not os.path.exists(MODEL_PATH):
 print(f"[startup] Loading model: {MODEL_PATH}", flush=True)
 model = YOLO(MODEL_PATH)
 print("[startup] Model loaded. Service ready.", flush=True)
+# Flask's dev server handles requests on parallel threads, but one YOLO model
+# object is not safe to call from several threads at once (Ultralytics'
+# thread-safety guide): concurrent scans could mix up results or crash.
+model_lock = threading.Lock()
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -62,10 +67,15 @@ def predict():
         if width * height > MAX_IMAGE_PIXELS:
             return jsonify({'success': False,
                             'error': f'Image too large ({width}x{height} px)'}), 413
-        img = img.convert("RGB")
+        # Apply the EXIF orientation tag (phone photos) so the model sees the
+        # board the way browsers display it; otherwise boxes come back in a
+        # rotated coordinate space and the frontend overlay is misplaced.
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        width, height = img.size
         
         # Run inference
-        results = model.predict(source=img, conf=0.15, line_width=2, device=device)
+        with model_lock:
+            results = model.predict(source=img, conf=0.15, line_width=2, device=device)
         
         # Move tensors to CPU
         local_boxes = results[0].boxes.cpu()
