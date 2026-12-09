@@ -6,6 +6,21 @@ Built as a microservices architecture with a React dashboard, Node.js API gatewa
 
 ---
 
+## Results
+
+Trained for 50 epochs on the PKU-Market-PCB dataset (full details in
+[PROJECT_REPORT.md](PROJECT_REPORT.md)):
+
+| Metric | Value |
+|--------|------:|
+| Precision | 96.23% |
+| Recall | 85.27% |
+| mAP@0.50 | 90.86% |
+| mAP@0.50-95 | 55.10% |
+| Inference latency (RTX 4060) | under 20 ms per image |
+
+---
+
 ## Architecture
 
 ```
